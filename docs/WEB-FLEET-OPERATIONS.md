@@ -77,6 +77,119 @@ Use this failure mode and effects analysis (FMEA) to decide which change to try 
 | A dialog covers the HUD or an action targets the wrong actor | Check identity, control and overlay on two advancing samples. Verify the expected effect and a stationary comparison actor. | Stop on ambiguity. Record intent before submission. Reconcile uncertain state before retrying. |
 | Local focus or pointer capture interrupts the operator | Verify the isolated input path on selection, keypress and dialog close. | Stop input immediately on interference and isolate the worker. |
 | Cleanup fails, making actor reuse unsafe | Compare issued logouts with verified roster returns, closures and offline scans. | Quarantine unresolved actors. Reserve more exit time for the next trial. |
+| Cgroup `MemoryHigh` clamp below a rig's working set causes zram thrashing | Check per-unit `MemoryCurrent` vs `MemoryHigh`, Memory PSI, kernel `sy` CPU and swap-out rate. | Set `MemoryHigh=infinity` and neutral `CPUWeight=100` for headless rigs (`~8.6–9.2 GiB` per 6-client rig); live unclamping dropped Memory PSI from `56.4%` to `0.00%` without restarting clients. |
+| Long-lived operator sessions slow turns while browser calls stay fast | Measure browser command latency separately from operator turn gap, step count and context tokens. | Rotate bloated operator sessions (`>100k` tokens or `~150` steps) into fresh contexts with a short state handoff while leaving browsers live in world (`10×–20×` turn-latency reduction). |
+| 3D terminal raycasts miss or cascading radial submenus close on click | Compare 3D click vs Target HUD right-click, `aim` before `click`, and keyboard digit keys. | Open world terminal radials via Target HUD right-click (`right:380:22` at `1024×768`), always `aim:x:y` before `click:x:y`, and select submenu entries with keyboard digit keys. |
+
+## Scaling sustained live fleets to 30–42 clients
+
+The measurements below come from a sustained multi-rig live campaign running **7 headless browser rigs (42 clients)** against a **single dedicated game server host**. Treat these numbers as calibration baselines for similar hardware; re-measure on each machine and client build.
+
+### Separate server and client hosts
+
+* Host the single game server and database on a dedicated machine separate from the browser worker host so server simulation and PostgreSQL never compete with headless Chromium rendering.
+* Route loopback gateway UDP traffic through a relay that buffers initial pre-connect packets until the upstream socket pairs cleanly.
+* When compiling server images for a different host CPU architecture, build natively on the target CPU and include compiled template lists and data trees (`build/templates.sql`, `dsrc`, `serverdata`).
+
+### Staged ramp-up and disjoint port hygiene
+
+* Ramp clients in small waves (for example, one 6-client rig at a time, opening 2 tabs per step over ~5 minutes), checking GPU VRAM and temperature after every pair.
+* Assign disjoint non-ephemeral loopback port blocks to each 6-client rig and verify zero ephemeral socket collisions (`ss -tan`) before starting gateways.
+
+### Avoid silent cgroup `MemoryHigh` throttling
+
+* A 6-client headless Vulkan/ANGLE Chromium rig naturally holds **`~8.6–9.2 GiB` RAM**.
+* Automatic per-unit `MemoryHigh` clamps below that working set force aggressive zram/swap thrashing, driving `>50%` Memory PSI, `>30%` kernel `sy` CPU and 10-second screenshot timeouts.
+* Removing artificial `MemoryHigh` clamps (`MemoryHigh=infinity`, neutral `CPUWeight=100`) dropped Memory PSI from **`56.4%` to `0.00%` live**, kernel `sy` CPU from `34%` to `11%`, and swap-out to `0` with zero client restarts. Keep real hardware safety, thermal and fault monitors active.
+
+### Measured 42-client hardware footprint
+
+Measured on a **32-thread CPU, 124 GiB RAM, 16 GiB GPU** client host connected to a dedicated server host:
+
+| Resource | Per 6-client rig | Total at 7 rigs / 42 clients | Bottleneck status |
+| --- | ---: | ---: | --- |
+| Client host RAM (`124 GiB`) | `8.6–9.2 GiB` | `89 GiB` used (`35 GiB` avail, **`0.00%` Mem PSI**) | Ample headroom |
+| Client host VRAM (`16.4 GiB`) | `1.0–1.9 GiB` | `11.7 GiB` used (`4.5 GiB` free, `33°C`, `30–38%` GPU) | Comfortable headroom |
+| Client host CPU (`32` threads) | `~4.5–5` threads | `~95%` busy (`load 73–78`, **`45–47%` CPU PSI**) | **Primary hardware limiter** |
+| Dedicated game server | Minimal | `load 6.3–6.9`, `82–90 GiB` RAM avail | Ample headroom |
+
+**CPU threads saturate before RAM or 16 GiB VRAM.** Measure sustained qualifying checks per hour before widening past the CPU knee.
+
+### Rotate bloated operator contexts (`10×–20×` turn-latency win)
+
+In sustained AI-driven fleets, the **#1 throughput bottleneck** can be operator context growth rather than host hardware. In one live profile across 7 rigs:
+
+* Headless browser actions stayed steady at **`5.6–9.7 s`** across every rig.
+* Long-running operator sessions (`417–535` steps, `122k–227k` tokens/turn) degraded to **`101–168 s` per turn**.
+* Fresh sessions (`130–146` steps, `35k–43k` tokens/turn) ran **`41–54 s` per turn** and completed more game actions in 15 minutes than all five older rigs combined.
+
+Rotating bloated operator sessions (`>100k` tokens or `~150` steps) into fresh contexts with a concise state handoff (seat, active check, current location) while leaving all Chromium browsers running untouched in world reduced median turn latency to **`7–10 s`** (`10×–20×` faster), raised seats active within 120 seconds from `24/42` to `40/42`, dropped median action gap to `44 s`, and tripled 10-minute throughput (**`36 → 108` checks/hr**) immediately. Across the full `511`-ticket live audit (`2,749` total checks, 7 rigs / 40 active seats), sustained throughput peaked at **`240/hr` (10 m)**, **`218/hr` (30 m)**, and **`207/hr` (60 m)**.
+
+* **Always terminate before spawning:** stop the bloated operator context *before* starting its fresh replacement; spawning the replacement first risks concurrent input-lock (`BlockingIOError`) overlap on the same seat.
+
+### Coordinator cadence, capability routing and dedicated blocker rig
+
+* **One coordinator per 6-client rig on a `90 s` sweep:** wake seats idle over `90 s`, enforce a `<= 10`-action budget per check, enforce a **`<= 3`-action fast `blocked` exit** when required level/ship/unlock/fixture prerequisites are absent, refill queues before reserve drops below 2, and trigger operator context rotation near `~150` steps.
+* **Route checks by account capability:** assign UI, options, command-browser, expertise, bazaar, map, GCW status, collections and vendor-catalog checks to fresh low-level accounts; reserve aged/geared accounts for combat, housing, veteran claims, space, crafting and heroic encounters.
+* **Slice tickets atomically:** target `2–4` focused checks per ticket rather than open-ended multi-step explorations (which averaged `18–25` checks/ticket in early waves).
+* **Dedicate one positioned/geared rig exclusively to blockers:** treat every prior `blocked` report as an unverified claim, diverge across at least five materially distinct hypotheses/rivals (keeping *input/routing/Test Center workaround exists* vs *genuine defect or hard fixture gate*), precommit predictions and stop rules, broadcast every solved workaround fleet-wide, and record confirmed defects/hard gates so other rigs stop retrying them.
+* **Final tail-drain work-stealing:** once remaining queues drop to `<= 2`, steal only un-audited pending tail items (`index >= 1`) into idle (`0`-ready) seats so the final tail executes in parallel at `index 0` rather than serializing behind slow stragglers; let seats with no remaining pending work stand down cleanly.
+* **Visually verify screenshots before accepting `observed`:** inspect the actual capture before publishing or counting an `observed` claim, catching false-positive text where the expected dialog never opened.
+
+### Verified web client input and HUD recipes
+
+* Pair `aim:x:y` immediately before `click:x:y` to prevent relative pointer drift on the game canvas.
+* Open 3D world terminal radials via Target HUD right-click (`right:380:22` at `1024×768`) when 3D mesh raycasts or mouselook intercept clicks.
+* For cascading radial submenus, use `aim:X:Y right:X:Y wait:700 aim:SUB_X:SUB_Y wait:400 double:SUB_X:SUB_Y`: a single `click` silently closes the submenu without firing, and keyboard digit keys fire the root radial item rather than the submenu entry.
+* To tilt the camera steeply upward without right-drag (for sky, fireworks, or roofline checks), press `Alt` to toggle free-look/mouselook, then `aim:512:120` (`Alt wait:300 aim:512:120`); press `Alt` again afterward to exit free-look mode so subsequent `aim` calls do not keep rotating the camera.
+* When chained `aim:x:y right:x:y` overshoots or spins the camera, split `aim` and `right` into two separate action calls so the right-click lands cleanly.
+* Never send `text:~` through the browser input harness (it raises an assertion error and clears the last saved action state); recover a stuck cached view with a passive empty-action capture (`[]`).
+* Note that Datapad `Teleport (God Mode)` on a cross-planet waypoint keeps the character on the current planet at the target X/Z coordinates rather than switching planets.
+* Capture a fresh `wait` frame after `LOGIN` rather than re-reading cached screenshots (which can stay visually stuck on the connecting screen); never press `Escape` on login or character-creation screens.
+* Use `v` or `/map` for the Planetary Map (`m` opens overhead radar); confirm `/setgodmode 0` and `/setSpeed 1` before capturing normal-mode proof; use `/showInstanceInformation` to distinguish instance-flagging status from level or travel blockers.
+* Press `Alt` alone *first* before opening UI windows (`v` Planet Map, `Escape` Game Menu, `o` Options), and never combine `Alt` and `aim` in the same call; for zero-offset Options clicks, use `Alt` -> `o` -> `aim:X:Y wait:200 click:X:Y`.
+* For indoor corridor camera resets, run `aim:512:<y>` followed by a single `PageDown` and `Alt` alone.
+* Use `/structureStatus` to open the structure status SUI directly and `/setPermission` to confirm permission syntax without walking to a house sign.
+* At the Test Center `Character Builder Terminal` (Blue Frog), acquire a zero-credit normal-mode ship fixture via `Ships -> Pilot Skills -> Freelance - Smuggler Alliance` -> `Ship Chassis -> Factionless YT-2400` -> right-click `3) Generate Ship` to populate a ship control device in Datapad.
+* Open a Starport `Ticket Terminal` via `Alt` -> `aim:380:22 wait:300 right:380:22 wait:700` -> `Use` to inspect interplanetary routes and exact one-way fares in normal mode.
+
+### Active fixture staging, normal-mode proof gate and QA server tuning
+
+* **Active fixture resolution instead of starter fast-blocking:** assign one dedicated rig to stage prerequisites on demand — seeding market categories at a local Bazaar, granting profession/level/credit/item/ship fixtures via the `Character Builder Terminal`, pairing a second player for chat/guild/combat checks, and rotating reversible seasonal event profiles — rather than recording repeated blocked results against un-staged starter characters.
+* **Strict godmode-for-setup -> normal-mode proof gate:** elevated commands and terminal builders may be used *only* to prepare prerequisites. Every verification sequence must execute `/setgodmode 0` before performing the actual test steps and capturing screenshot proof. `web-fleet fixtures` enforces this handoff via `NormalModeProofPlan`.
+* **QA server configuration defaults:** set `idleLogoutTimeSec=86400` (prevent idle disconnects during sustained multi-rig runs), `maxAuctionsPerPlayer=250` (allow seeding all Bazaar categories from a single fixture character), and `manufactureTimeOverride=1` (fast factory runs for crafting checks), keeping seasonal toggles in named reversible profiles so event-specific tests can be switched cleanly across restarts.
+* **Multi-rig relaunch preflight:** after stopping headless rigs, inspect each rig's `seats/` directory for stale `up.json` markers, orphaned `.in`, `.working` or `.tmp` queue files, and stale per-seat `manual-input.lock` files (`python3 swg-tests.py web-fleet fixtures --check-rigs <dir...>`) before starting the next launch.
+
+### Eliminate tool-wait ping-pong, separate Tier-1/Tier-2 queues, and automate two-tier recycling
+
+Profiling a live 42-client campaign (7 rigs, all seats active, `~42` screenshots/min) exposed why fast models can still stall near `13–20` resolved tickets/hr instead of `120+`/hr:
+
+* **Inference was not the bottleneck.** Fast operator models averaged **`1.3–2.8 s/turn`** (**`14–23%`** of wall time). The other **`77–86%`** was tool wait time (`8–15 s` per harness call plus `4–8 s` per screenshot read).
+* **Uncapped single-action ping-pong multiplied cost.** Individual passes ran **`7–14 min`** with **`17–29` harness calls** and **`8–21` screenshot reads** (averaging **`~200` screenshots per resolved ticket**), plus **`3–4` wasted cold-start turns** per ticket inspecting CLI help/syntax.
+* **Mixed queues blocked easy wins.** Multi-step gameplay slogs (multi-tick combat loops, guild/PvP rules, fishing, calibration) sat ahead of 1-pass item, UI, tooltip and slash-command checks.
+
+Apply this four-part architecture to keep sustained velocity high without sacrificing normal-mode proof quality:
+
+1. **Bake harness syntax into operator instructions and cap every batch:** include exact command/coordinate syntax, `/target` + `/conversationStart` NPC shortcuts, and the waypoint warp sequence directly in the operator prompt. Enforce **`<= 5` harness calls** and **`<= 3` image reads** per batch (`low` resolution for navigation, `medium` for final proof), chaining intermediate commands with short delays (`@200`) and keeping `@600` for the proof frame.
+2. **Segregate Tier-1 fast batches from Tier-2 gameplay:** partition the backlog with `web-fleet velocity --partition` so fast-lane rigs (`6` of `7` rigs) receive cohesive **`4`-ticket same-screen Tier-1 clusters** (static items/schematics, UI/expertise/tooltips/slash commands, single-NPC/vendor checks) while a dedicated specialist rig handles Tier-2 multi-step gameplay (`0` Tier-2 leaks into fast clusters). Apply a **hard 2-pass kill switch** that moves unproven tickets to a deferred tail rather than sinking `10–20` passes into one ticket.
+3. **Reuse persistent per-seat operators and recycle on two tiers:** keep one operator session per seat for consecutive batches, and enforce automatic kill-before-spawn recycling before context bloat slows turns:
+   * **Operators:** recycle after **`5` completed batches**, **`>= 35` steps**, **`>= 35k` tokens**, or **`> 3 min` stall**.
+   * **Coordinators:** run a **`15`-minute watchdog** that recycles any coordinator at **`>= 15` resolved tickets**, **`>= 160` steps**, **`>= 80k` max tokens**, **`> 6 min` stall**, or explicit `READY_FOR_RECYCLE` signal.
+4. **Monitor bottlenecks offline with `web-fleet velocity`:**
+   ```sh
+   python3 swg-tests.py web-fleet velocity --policy
+   python3 swg-tests.py web-fleet velocity --check-recycle sessions.json --role operator
+   python3 swg-tests.py web-fleet velocity --partition backlog.json --rigs a,b,c,d,e,f,g --tier2-rigs b --deferred deferred.jsonl
+   python3 swg-tests.py web-fleet velocity --profile passes.json
+   ```
+
+### Multi-rig relaunch hygiene and guard resilience
+
+* **Retry atomic status-file reads on copy-on-write filesystems:** when multiple concurrent rigs poll a shared `health.json` updated via atomic rename (e.g., on btrfs), retry reads multiple times on `st_nlink == 0` with fresh stats instead of tripping false safety exits.
+* **Verify per-seat lock files before relaunch:** `web-fleet fixtures --check-rigs <dir...>` now flags non-empty `seats/<seat>/manual-input.lock` files whose latest entry is malformed, carries `"open": true`, lacks a matching `.in.done` / `.in.out` receipt, or recorded an `"error"` in `.in.out` — back up and clear flagged locks before starting fresh controllers.
+* **Retry ephemeral port binds and sequence tab startup:** retry loopback gateway startup (up to 3 attempts) when ephemeral outbound ports collide with rig port ranges, and open all browser tabs before issuing world-entry input.
+* **Avoid shared FIFO queue starvation:** do not serialize browser rigs behind unrelated heavy jobs in a shared FIFO queue when the GPU/VRAM/thermal/RAM safety guard is healthy; launch directly under per-rig admission units while keeping all hardware and safety-guard checks intact.
+
 
 ## Improve one setting at a time with PDCA
 
